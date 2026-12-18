@@ -1,37 +1,128 @@
-name: Build Android APK
+name: Build
 
 on:
-  workflow_dispatch:  
-  push:
-    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      Alpha:
+        description: 'Alpha'
+        required: true
+        default: 'true'
+      Premium:
+        description: 'Premium'
+        required: true
+        default: 'false'
+      Foss:
+        description: 'Foss'
+        required: true
+        default: 'false'
+      OnlyArm64:
+        description: '仅构建arm64-v8a'
+        required: true
+        default: 'true'
 
 jobs:
   build:
+    name: "Build APKs"
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: source
+
+    permissions:
+      contents: write
+
+    timeout-minutes: 120
+
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'zulu'
           java-version: 17
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Grant execute permission
+      - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Check build-logic
+        run: ./gradlew check -p build-logic
 
-      - name: Upload APK
+      - name: Prepare signing keystore
+        env:
+          SECRET_STORE_FILE: ${{ secrets.STORE_FILE }}
+          SECRET_STORE_BASE64: ${{ secrets.STORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p ./app
+          if [ -n "$SECRET_STORE_BASE64" ] && [ -n "$SECRET_STORE_FILE" ]; then
+            echo "$SECRET_STORE_BASE64" | base64 -di > "./app/${SECRET_STORE_FILE}"
+            echo "STORE_FILE=${SECRET_STORE_FILE}" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${SECRET_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "./app/temp-release.keystore" \
+              -alias tempalias \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass temppass -keypass temppass \
+              -dname "CN=Temp, OU=Dev, O=Temp, L=Temp, ST=Temp, C=US"
+            echo "STORE_FILE=temp-release.keystore" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=temppass" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=tempalias" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=temppass" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build with Gradle
+        env:
+          BUILD_ALPHA: ${{ github.event.inputs.Alpha }}
+          BUILD_PREMIUM: ${{ github.event.inputs.Premium }}
+          BUILD_FOSS: ${{ github.event.inputs.Foss }}
+          ONLY_ARM64: ${{ github.event.inputs.OnlyArm64 }}
+        run: |
+          TASKS=""
+          if [ "$BUILD_ALPHA" = 'true' ]; then
+            if [ "$ONLY_ARM64" = 'true' ]; then
+              TASKS="$TASKS assembleArm64-v8aAlphaRelease"
+            else
+              TASKS="$TASKS assembleArm64-v8aAlphaRelease assembleArmeabi-v7aAlphaRelease assembleX86AlphaRelease assembleX86_64AlphaRelease"
+            fi
+          fi
+          if [ "$BUILD_PREMIUM" = 'true' ]; then
+            if [ "$ONLY_ARM64" = 'true' ]; then
+              TASKS="$TASKS assembleArm64-v8aPremiumRelease"
+            else
+              TASKS="$TASKS assembleArm64-v8aPremiumRelease assembleArmeabi-v7aPremiumRelease assembleX86PremiumRelease assembleX86_64PremiumRelease"
+            fi
+          fi
+          if [ "$BUILD_FOSS" = 'true' ]; then
+            if [ "$ONLY_ARM64" = 'true' ]; then
+              TASKS="$TASKS assembleArm64-v8aFossRelease"
+            else
+              TASKS="$TASKS assembleArm64-v8aFossRelease assembleArmeabi-v7aFossRelease assembleX86FossRelease assembleX86_64FossRelease"
+            fi
+          fi
+          if [ -z "$TASKS" ]; then
+            TASKS="assembleRelease"
+          fi
+          echo "Running: ./gradlew $TASKS"
+          ./gradlew $TASKS --daemon --parallel
+
+      - name: Move APKs
+        run: |
+          mkdir -p ./apk-output
+          find . -path '*/build/outputs/apk/*/release/*.apk' -exec mv {} ./apk-output/ \;
+          ls -la ./apk-output
+
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: "**/build/outputs/apk/**/*.apk"
+          name: APKs
+          path: source/apk-output/*.apk
